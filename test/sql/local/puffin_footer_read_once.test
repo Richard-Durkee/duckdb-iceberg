@@ -1,0 +1,52 @@
+# name: test/sql/local/puffin_footer_read_once.test
+# description: Verifying deletion vectors reads the footer of a Puffin file once, not once per vector
+# group: [local]
+
+include test/sql/init_requires
+
+statement ok
+SET iceberg_unsafe_skip_puffin_verification = false;
+
+foreach threads 1 4
+
+statement ok
+SET threads={threads};
+
+statement ok
+CALL enable_logging('FileSystem', storage = 'memory');
+
+# The one Puffin file holds the deletion vectors of three data files, and the fourth data file has none.
+query II
+SELECT count(*), min(id)
+FROM iceberg_scan('{WORKING_DIRECTORY}/data/persistent/multi_deletion_vector_puffin', allow_moved_paths = true);
+----
+17	1
+
+# Three reads of the vector blobs, plus two reads of the footer (the trailer and the footer payload) for the file.
+query I
+SELECT count(*)
+FROM duckdb_logs_parsed('FileSystem')
+WHERE path LIKE '%-deletes.puffin' AND op = 'READ';
+----
+5
+
+statement ok
+CALL disable_logging();
+
+statement ok
+CALL truncate_duckdb_logs();
+
+endloop
+
+statement ok
+RESET threads;
+
+# The footer of this Puffin file lists the second deletion vector at another offset than the manifest does.
+statement error
+SELECT count(*)
+FROM iceberg_scan('{WORKING_DIRECTORY}/data/persistent/multi_deletion_vector_puffin_stale_footer', allow_moved_paths = true);
+----
+<REGEX>:.*Deletion vector blob with offset \(46\) and length \(42\) not found in Puffin file.*SET iceberg_unsafe_skip_puffin_verification = true.*
+
+statement ok
+RESET iceberg_unsafe_skip_puffin_verification;

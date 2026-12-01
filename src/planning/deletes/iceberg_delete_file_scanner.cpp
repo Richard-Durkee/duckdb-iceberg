@@ -23,35 +23,49 @@
 
 namespace duckdb {
 
-namespace {
-
-using PuffinDeletionVectorVerificationResult = std::variant<std::monostate, string>;
-
-static PuffinDeletionVectorVerificationResult VerifyPuffinDeletionVector(FileSystem &fs, FileHandle &handle,
-                                                                         int64_t content_offset, int64_t content_size) {
-	auto footer_result = IcebergPuffinReader::ReadFooter(fs, handle, handle.GetPath());
-	if (auto error = std::get_if<string>(&footer_result)) {
-		return *error;
-	}
-	auto &footer = std::get<IcebergPuffinFileFooter>(footer_result);
-
-	bool contains_blob = false;
-	for (auto &blob : footer.file_metadata.blobs) {
-		if (blob.type != "deletion-vector-v1") {
-			return "Deletion vector Puffin blob type mismatch: expected deletion-vector-v1";
+optional<string> IcebergPuffinFooterCache::VerifyDeletionVector(FileSystem &fs, FileHandle &handle,
+                                                                int64_t content_offset, int64_t content_size) {
+	shared_ptr<Footer> footer;
+	{
+		lock_guard<mutex> guard(lock);
+		auto &entry = footers[handle.GetPath()];
+		if (!entry) {
+			entry = make_shared_ptr<Footer>();
 		}
-		if (blob.offset == content_offset && blob.length == content_size) {
-			contains_blob = true;
-		}
+		footer = entry;
 	}
-	if (!contains_blob) {
+	// Workers that verify vectors of the same file wait for the first one to read the footer. A failed read leaves
+	// the footer unloaded, so the next worker reads it again.
+	lock_guard<mutex> guard(footer->lock);
+	if (!footer->loaded) {
+		auto footer_result = IcebergPuffinReader::ReadFooter(fs, handle, handle.GetPath());
+		if (auto error = std::get_if<string>(&footer_result)) {
+			return *error;
+		}
+		auto &read_footer = std::get<IcebergPuffinFileFooter>(footer_result);
+		for (auto &blob : read_footer.file_metadata.blobs) {
+			if (blob.type != "deletion-vector-v1") {
+				footer->error = "Deletion vector Puffin blob type mismatch: expected deletion-vector-v1";
+				break;
+			}
+			footer->blobs.emplace(blob.offset, blob.length);
+		}
+		footer->loaded = true;
+	}
+	if (!footer->error.empty()) {
+		return footer->error;
+	}
+	if (footer->blobs.find({content_offset, content_size}) == footer->blobs.end()) {
 		return StringUtil::Format("Deletion vector blob with offset (%d) and length (%d) not found in Puffin file",
 		                          content_offset, content_size);
 	}
-	return std::monostate {};
+	return nullopt;
 }
 
-static void ScanPuffinFile(const IcebergDeleteExecutionContext &context, const IcebergDeleteScanEntry &scan_entry) {
+namespace {
+
+static void ScanPuffinFile(const IcebergDeleteExecutionContext &context, IcebergPuffinFooterCache &footers,
+                           const IcebergDeleteScanEntry &scan_entry) {
 	auto &data_file = scan_entry.file;
 	if (context.metadata.iceberg_version < 3) {
 		throw InvalidConfigurationException("DeletionVector not supported in Iceberg V%d",
@@ -86,8 +100,8 @@ static void ScanPuffinFile(const IcebergDeleteExecutionContext &context, const I
 	Value skip_verification;
 	if (!context.context.TryGetCurrentSetting(SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE, skip_verification) ||
 	    !skip_verification.GetValue<bool>()) {
-		auto verification_result = VerifyPuffinDeletionVector(context.fs, *file_handle, offset, length);
-		if (auto error = std::get_if<string>(&verification_result)) {
+		auto error = footers.VerifyDeletionVector(context.fs, *file_handle, offset, length);
+		if (error) {
 			throw InvalidConfigurationException("%s. Older versions of DuckDB wrote deletion vector files as bare "
 			                                    "blobs. To read those files, run \"SET "
 			                                    "%s = true\"",
@@ -371,6 +385,7 @@ static void ScanParquetDeleteFiles(const IcebergDeleteExecutionContext &context,
 } // namespace
 
 IcebergDeleteScanResult IcebergDeleteFileScanner::ScanFiles(const IcebergDeleteExecutionContext &context,
+                                                            IcebergPuffinFooterCache &footers,
                                                             const vector<IcebergDeleteScanEntry> &entries) {
 	IcebergDeleteScanResult result;
 	vector<reference<const IcebergDeleteScanEntry>> positional_delete_entries;
@@ -390,7 +405,7 @@ IcebergDeleteScanResult IcebergDeleteFileScanner::ScanFiles(const IcebergDeleteE
 				                                    data_file.file_path, static_cast<uint8_t>(data_file.content));
 			}
 		} else if (StringUtil::CIEquals(data_file.file_format, "puffin")) {
-			ScanPuffinFile(context, scan_entry);
+			ScanPuffinFile(context, footers, scan_entry);
 		} else {
 			throw NotImplementedException(
 			    "File format '%s' not supported for deletes, only supports 'parquet' and 'puffin' currently",
@@ -420,10 +435,10 @@ static void CompleteDeleteFileLoad(IcebergDeleteFileLoadState &load, const Error
 }
 
 //! Reads delete files and publishes them. Throws, and publishes nothing, when the read fails.
-static void ReadDeleteFiles(const IcebergDeleteExecutionContext &context,
+static void ReadDeleteFiles(const IcebergDeleteExecutionContext &context, IcebergPuffinFooterCache &footers,
                             const vector<IcebergDeleteScanEntry> &entries) {
 	context.context.InterruptCheck();
-	auto scanned = IcebergDeleteFileScanner::ScanFiles(context, entries);
+	auto scanned = IcebergDeleteFileScanner::ScanFiles(context, footers, entries);
 	for (auto &entry : scanned.equality_delete_data) {
 		if (entry.delete_file->equality_values.size()) {
 			entry.load->equality_delete = std::move(entry.delete_file);
@@ -440,12 +455,12 @@ static void ReadDeleteFiles(const IcebergDeleteExecutionContext &context,
 class IcebergDeleteFileReadTask : public BaseExecutorTask {
 public:
 	IcebergDeleteFileReadTask(TaskExecutor &executor, const IcebergDeleteExecutionContext &context,
-	                          vector<IcebergDeleteScanEntry> entries_p)
-	    : BaseExecutorTask(executor), context(context), entries(std::move(entries_p)) {
+	                          IcebergPuffinFooterCache &footers, vector<IcebergDeleteScanEntry> entries_p)
+	    : BaseExecutorTask(executor), context(context), footers(footers), entries(std::move(entries_p)) {
 	}
 
 	void ExecuteTask() override {
-		ReadDeleteFiles(context, entries);
+		ReadDeleteFiles(context, footers, entries);
 	}
 
 	string TaskType() const override {
@@ -454,6 +469,7 @@ public:
 
 private:
 	const IcebergDeleteExecutionContext &context;
+	IcebergPuffinFooterCache &footers;
 	const vector<IcebergDeleteScanEntry> entries;
 };
 
@@ -527,8 +543,8 @@ IcebergDeletePlan IcebergDeleteExecutionState::ProcessDeletes(const IcebergDelet
 						scan_entries[i].load->read_tasks = read_tasks;
 						task_entries.push_back(std::move(scan_entries[i]));
 					}
-					tasks.push_back(
-					    make_uniq<IcebergDeleteFileReadTask>(*read_tasks, context, std::move(task_entries)));
+					tasks.push_back(make_uniq<IcebergDeleteFileReadTask>(*read_tasks, context, puffin_footers,
+					                                                     std::move(task_entries)));
 				}
 				read_tasks->ScheduleTasks(std::move(tasks));
 			}
@@ -539,7 +555,7 @@ IcebergDeletePlan IcebergDeleteExecutionState::ProcessDeletes(const IcebergDelet
 			read_tasks->WorkOnTasks();
 		} else if (!scan_entries.empty()) {
 			// Few enough for one read: no task is queued.
-			ReadDeleteFiles(context, scan_entries);
+			ReadDeleteFiles(context, puffin_footers, scan_entries);
 		}
 	} catch (std::exception &ex) {
 		// This worker leaves, and nothing else publishes what it claimed: no worker may wait for it.

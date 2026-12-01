@@ -1,0 +1,1 @@
+A copy of multi_deletion_vector_puffin with the Puffin footer offset of the second deletion vector edited from 46 to 47 (one byte, at file offset 504 of the Puffin file). The manifest still says 46, so verification reports that the blob is not found.

@@ -7,6 +7,10 @@
 #include "core/deletes/iceberg_delete_file.hpp"
 
 #include <condition_variable>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#include <utility>
 
 namespace duckdb {
 
@@ -16,6 +20,27 @@ struct IcebergDeletePlan {
 	//! Equality-delete values are materialized separately from positional deletes, which become a DeleteFilter.
 	vector<reference<const IcebergEqualityDeleteFile>> equality_deletes;
 	unique_ptr<DeleteFilter> positional_deletes;
+};
+
+//! The footers of Puffin files with deletion vectors, read once per file instead of once per vector.
+class IcebergPuffinFooterCache {
+public:
+	//! Returns an error when the Puffin file does not hold a deletion vector with this offset and length.
+	//! The footer is read when no earlier call did.
+	optional<string> VerifyDeletionVector(FileSystem &fs, FileHandle &handle, int64_t content_offset,
+	                                      int64_t content_size);
+
+private:
+	struct Footer {
+		mutex lock;
+		bool loaded = false;
+		string error;
+		set<pair<int64_t, int64_t>> blobs;
+	};
+
+private:
+	mutex lock;
+	unordered_map<string, shared_ptr<Footer>> footers;
 };
 
 //! Only execution dependencies: no manifest discovery, filtering, or scan-plan provider.
@@ -67,6 +92,7 @@ struct IcebergDeleteScanResult {
 
 struct IcebergDeleteFileScanner {
 	static IcebergDeleteScanResult ScanFiles(const IcebergDeleteExecutionContext &context,
+	                                         IcebergPuffinFooterCache &footers,
 	                                         const vector<IcebergDeleteScanEntry> &entries);
 };
 
@@ -86,6 +112,7 @@ public:
 
 private:
 	mutable mutex lock;
+	IcebergPuffinFooterCache puffin_footers;
 	//! Assembled task results retained for DELETE/UPDATE, never used to filter another task.
 	position_delete_map_t positional_delete_data;
 	//! File identities select buckets; complete descriptors retain scan semantics.

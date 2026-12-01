@@ -16,6 +16,7 @@
 #include "catalog/rest/api/iceberg_expression.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
 #include "core/deletes/iceberg_deletion_vector.hpp"
+#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
 #include "core/expression/iceberg_value.hpp"
 #include "function/scan_planning/iceberg_row_filter.hpp"
 #include "planning/deletes/iceberg_delete_file_scanner.hpp"
@@ -598,6 +599,67 @@ TEST_CASE("Iceberg delete loads retain owned file scope in their cache identity"
 	}
 }
 
+static string PuffinTestPath(FileSystem &fs, const string &name) {
+	auto dir = fs.JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir");
+	fs.CreateDirectoriesRecursive(dir);
+	return fs.JoinPath(dir, name + "-" + UUID::ToString(UUID::GenerateRandomUUID()) + ".puffin");
+}
+
+static IcebergPuffinBlobMetadata PuffinTestBlob(const string &type) {
+	IcebergPuffinBlobMetadata metadata;
+	metadata.type = type;
+	metadata.fields.push_back(MultiFileReader::DELETE_POS_FIELD_ID);
+	metadata.snapshot_id = -1;
+	metadata.sequence_number = -1;
+	return metadata;
+}
+
+TEST_CASE("Iceberg Puffin footer cache reports a blob type mismatch on every call", "[iceberg_planning]") {
+	LocalFileSystem fs;
+	auto path = PuffinTestPath(fs, "blob-type");
+	{
+		IcebergPuffinWriter writer(fs, path);
+		writer.WriteBlob(vector<data_t> {1, 2, 3}, PuffinTestBlob("apache-datasketches-theta-v1"));
+		writer.Finish();
+	}
+	IcebergPuffinFooterCache footers;
+	for (idx_t i = 0; i < 2; i++) {
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		auto error = footers.VerifyDeletionVector(fs, *handle, 4, 3);
+		REQUIRE(error.has_value());
+		REQUIRE(*error == "Deletion vector Puffin blob type mismatch: expected deletion-vector-v1");
+	}
+	fs.RemoveFile(path);
+}
+
+TEST_CASE("Iceberg Puffin footer cache reads the footer again after a failed read", "[iceberg_planning]") {
+	LocalFileSystem fs;
+	auto path = PuffinTestPath(fs, "retry");
+	{
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		string junk = "not a puffin file";
+		handle->Write(const_cast<char *>(junk.data()), junk.size());
+	}
+	IcebergPuffinFooterCache footers;
+	{
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		REQUIRE(footers.VerifyDeletionVector(fs, *handle, 4, 3).has_value());
+	}
+	fs.RemoveFile(path);
+	idx_t offset;
+	{
+		IcebergPuffinWriter writer(fs, path);
+		offset = writer.WriteBlob(vector<data_t> {1, 2, 3}, PuffinTestBlob("deletion-vector-v1"));
+		writer.Finish();
+	}
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	REQUIRE_FALSE(footers.VerifyDeletionVector(fs, *handle, NumericCast<int64_t>(offset), 3).has_value());
+	auto missing = footers.VerifyDeletionVector(fs, *handle, NumericCast<int64_t>(offset) + 1, 3);
+	REQUIRE(missing.has_value());
+	REQUIRE_THAT(*missing, Catch::Matchers::Contains("not found in Puffin file"));
+	fs.RemoveFile(path);
+}
+
 TEST_CASE("Iceberg Puffin validation requires an explicit reference even with equal bounds", "[iceberg_planning]") {
 	DuckDB database(nullptr);
 	Connection connection(database);
@@ -611,7 +673,8 @@ TEST_CASE("Iceberg Puffin validation requires an explicit reference even with eq
 	auto file = DeleteEntry(0, Value(1)).data_file;
 	SetFilePathBounds(file, "data.parquet", "data.parquet");
 	IcebergDeleteScanEntry entry {IcebergDeleteFile(file), make_shared_ptr<IcebergDeleteFileLoadState>()};
-	REQUIRE_THROWS_WITH(IcebergDeleteFileScanner::ScanFiles(execution, {entry}),
+	IcebergPuffinFooterCache footers;
+	REQUIRE_THROWS_WITH(IcebergDeleteFileScanner::ScanFiles(execution, footers, {entry}),
 	                    Catch::Matchers::Contains("Puffin delete file is missing 'referenced_data_file'"));
 }
 
