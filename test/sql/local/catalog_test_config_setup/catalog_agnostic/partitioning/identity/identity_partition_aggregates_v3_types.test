@@ -1,0 +1,73 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/partitioning/identity/identity_partition_aggregates_v3_types.test
+# description: COUNT, MIN and MAX over identity partition columns of v3 types give the same results as a scan
+# group: [identity]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env FORMAT_V3_SUPPORT
+
+require-env TIMESTAMP_NS_SUPPORT
+
+include test/sql/init_requires
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS my_datalake.default;
+
+statement ok
+SET iceberg_use_server_side_scan_planning=false;
+
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.identity_partition_v3_tsns;
+
+statement ok
+CREATE TABLE my_datalake.default.identity_partition_v3_tsns (id INTEGER, c TIMESTAMP_NS) PARTITIONED BY (c) WITH ('format-version' = 3);
+
+statement ok
+INSERT INTO my_datalake.default.identity_partition_v3_tsns VALUES (1, TIMESTAMP_NS '2024-01-01 00:00:00.000000001'), (2, TIMESTAMP_NS '2024-06-15 12:30:45.123456789'), (3, TIMESTAMP_NS '2025-03-31 23:59:59'), (4, TIMESTAMP_NS '2024-06-15 12:30:45.123456789');
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_v3_tsns WHERE c = TIMESTAMP_NS '2024-06-15 12:30:45.123456789';
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_v3_tsns WHERE c = TIMESTAMP_NS '2024-06-15 12:30:45.123456789';
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+SELECT min(c)::VARCHAR, max(c)::VARCHAR FROM my_datalake.default.identity_partition_v3_tsns;
+----
+2024-01-01 00:00:00.000000001	2025-03-31 23:59:59
+
+statement ok
+DROP TABLE my_datalake.default.identity_partition_v3_tsns;
+
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.identity_partition_v3_time;
+
+statement ok
+CREATE TABLE my_datalake.default.identity_partition_v3_time (id INTEGER, c TIME) PARTITIONED BY (c) WITH ('format-version' = 3);
+
+statement ok
+INSERT INTO my_datalake.default.identity_partition_v3_time VALUES (1, TIME '00:00:01'), (2, TIME '12:30:45.123456'), (3, TIME '23:59:59'), (4, TIME '12:30:45.123456');
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_v3_time WHERE c = TIME '12:30:45.123456';
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_v3_time WHERE c = TIME '12:30:45.123456';
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+SELECT min(c)::VARCHAR, max(c)::VARCHAR FROM my_datalake.default.identity_partition_v3_time;
+----
+00:00:01	23:59:59
+
+statement ok
+DROP TABLE my_datalake.default.identity_partition_v3_time;

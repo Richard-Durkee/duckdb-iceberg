@@ -62,6 +62,8 @@ public:
 	//! Statistics of a column of the scan, from the table statistics file of the scanned snapshot
 	unique_ptr<BaseStatistics> GetColumnStatistics(column_t column_index) const;
 	void GetStatistics(vector<PartitionStatistics> &result) const;
+	//! Exact min and max of an identity partition column that has a value in all live data files of the view
+	optional<std::pair<Value, Value>> GetPartitionColumnBounds(idx_t column_index) const;
 	IcebergPartition GetPartitionForDataFile(const string &file_path) const;
 
 private:

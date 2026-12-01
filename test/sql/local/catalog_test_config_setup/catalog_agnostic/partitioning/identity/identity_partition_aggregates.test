@@ -1,0 +1,315 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/partitioning/identity/identity_partition_aggregates.test
+# description: COUNT, MIN and MAX over identity partition columns are answered from the manifests when that is exact
+# group: [identity]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS my_datalake.default;
+
+# The plan assertions below are about iceberg_scan; iceberg_scan_tasks reports its statistics differently
+statement ok
+SET iceberg_use_server_side_scan_planning=false;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.identity_partition_aggregates;
+
+statement ok
+CREATE TABLE my_datalake.default.identity_partition_aggregates (id INTEGER, val INTEGER, region VARCHAR, part INTEGER)
+WITH ('write.delete.mode' = 'merge-on-read');
+
+statement ok
+ALTER TABLE my_datalake.default.identity_partition_aggregates SET PARTITIONED BY (region, part);
+
+statement ok
+INSERT INTO my_datalake.default.identity_partition_aggregates VALUES
+	(1, 10, 'a', 1), (2, 20, 'a', 1), (3, 30, 'b', 2), (4, 40, 'b', 2), (5, 50, 'b', 2), (6, 60, 'c', 3);
+
+# A second file in the partition (region, part) = ('b', 2)
+statement ok
+INSERT INTO my_datalake.default.identity_partition_aggregates VALUES (8, 80, 'b', 2);
+
+# Positive control: a scan is in the plan when the filter is not on a partition column
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE val > 35;
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+# A filter on a partition column that keeps or drops whole files needs no scan
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE region = 'a';
+----
+2
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part >= 2 AND region <> 'c';
+----
+4
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 9;
+----
+0
+
+# MIN and MAX of a partition column
+query IIII
+SELECT min(part), max(part), min(region), max(region) FROM my_datalake.default.identity_partition_aggregates;
+----
+1	3	a	c
+
+query II
+EXPLAIN SELECT min(part), max(part) FROM my_datalake.default.identity_partition_aggregates;
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+SELECT min(part), max(part) FROM my_datalake.default.identity_partition_aggregates WHERE region = 'b';
+----
+2	2
+
+# Filters that are not on partition columns, or that only some rows of a file satisfy, still scan
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE val > 35;
+----
+4
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2 AND val > 35;
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2 AND val > 35;
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+SELECT min(val), max(val) FROM my_datalake.default.identity_partition_aggregates;
+----
+10	80
+
+# OR and IN: core keeps these as a filter above the scan, so they scan. The optimizer rewrites part + 1 = 3 to part = 2
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1 OR part = 3;
+----
+3
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part IN (1, 3);
+----
+3
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part + 1 = 3;
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1 OR part = 3;
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part IN (1, 3);
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part + 1 = 3;
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+# Grouping and ordering a filtered scan of several files
+query II
+SELECT part, count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part >= 2 GROUP BY part ORDER BY part;
+----
+2	4
+3	1
+
+query I
+SELECT id FROM my_datalake.default.identity_partition_aggregates WHERE part = 2 ORDER BY id;
+----
+3
+4
+5
+8
+
+query II
+SELECT id, row_number() OVER (PARTITION BY part ORDER BY id) FROM my_datalake.default.identity_partition_aggregates WHERE part >= 2 ORDER BY id;
+----
+3	1
+4	2
+5	3
+6	1
+8	4
+
+# Changes of a transaction that are not committed
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO my_datalake.default.identity_partition_aggregates VALUES (9, 90, 'c', 3), (10, 100, 'd', 4);
+
+query III
+SELECT count(*), min(part), max(part) FROM my_datalake.default.identity_partition_aggregates;
+----
+9	1	4
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 3;
+----
+2
+
+statement ok
+DELETE FROM my_datalake.default.identity_partition_aggregates WHERE id = 9;
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 3;
+----
+1
+
+query III
+SELECT count(*), min(part), max(part) FROM my_datalake.default.identity_partition_aggregates;
+----
+8	1	4
+
+statement ok
+ROLLBACK;
+
+query III
+SELECT count(*), min(part), max(part) FROM my_datalake.default.identity_partition_aggregates;
+----
+7	1	3
+
+# A delete of a whole committed file that is not committed
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM my_datalake.default.identity_partition_aggregates WHERE part = 1;
+
+query III
+SELECT count(*), min(part), count(*) FILTER (WHERE part = 1) FROM my_datalake.default.identity_partition_aggregates;
+----
+5	2	0
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1;
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1;
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+4
+
+# The delete only matches the partitions it is in, so the other partitions are still answered from the manifests
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+physical_plan	<!REGEX>:(?s).*ICEBERG_SCAN.*
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1;
+----
+2
+
+query III
+SELECT count(*), min(part), count(*) FILTER (WHERE part = 1) FROM my_datalake.default.identity_partition_aggregates;
+----
+7	1	2
+
+# A delete of some rows of a partition
+statement ok
+DELETE FROM my_datalake.default.identity_partition_aggregates WHERE id = 3;
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 2;
+----
+physical_plan	<REGEX>:(?s).*ICEBERG_SCAN.*
+
+# The delete is a delete file, which is why the scan stays in the plan
+query I
+SELECT count(*) > 0 FROM iceberg_metadata(my_datalake.default.identity_partition_aggregates) WHERE manifest_content = 'DELETE';
+----
+true
+
+# Limits and offsets over several files with a partial delete
+query I
+SELECT id FROM my_datalake.default.identity_partition_aggregates WHERE region = 'b' ORDER BY part, id LIMIT 2 OFFSET 1;
+----
+5
+8
+
+query I
+SELECT id FROM my_datalake.default.identity_partition_aggregates ORDER BY part, id LIMIT 3 OFFSET 2;
+----
+4
+5
+8
+
+# A delete that leaves a file without rows
+statement ok
+DELETE FROM my_datalake.default.identity_partition_aggregates WHERE id <= 2;
+
+query III
+SELECT count(*), min(part), min(region) FROM my_datalake.default.identity_partition_aggregates;
+----
+4	2	b
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE part = 1;
+----
+0
+
+# NULL partition values
+statement ok
+INSERT INTO my_datalake.default.identity_partition_aggregates VALUES (7, 70, NULL, 4);
+
+query III
+SELECT min(region), max(region), min(part) FROM my_datalake.default.identity_partition_aggregates;
+----
+b	c	2
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE region IS NULL;
+----
+1
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE region = 'b';
+----
+3
+
+query I
+SELECT count(*) FROM my_datalake.default.identity_partition_aggregates WHERE region IS NOT NULL;
+----
+4
+
+statement ok
+DROP TABLE my_datalake.default.identity_partition_aggregates;

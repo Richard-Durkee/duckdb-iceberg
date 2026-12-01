@@ -24,6 +24,10 @@ public:
 	       optional_ptr<IcebergTableSchemaVersion> table_entry, const IcebergTableFilters &table_filters,
 	       const IcebergScanOrder &scan_order, bool server_side_planning_enabled);
 
+	//! Whether the data files come from a plan made by the catalog, for the filters of the first view of the scan
+	virtual bool IsServerSidePlanning() const {
+		return false;
+	}
 	virtual void LoadManifestList() = 0;
 	virtual void StartDataManifestScan(const vector<bool> &matching_manifests, idx_t filter_count) = 0;
 	virtual void ReadDeleteManifests(const vector<idx_t> &manifest_indexes, idx_t filter_count) = 0;
@@ -73,6 +77,9 @@ public:
 	ServerSideScanPlanProvider(IcebergServerSideScanPlan plan, const IcebergTableMetadata &metadata,
 	                           ClientContext &context);
 
+	bool IsServerSidePlanning() const override {
+		return true;
+	}
 	void LoadManifestList() override;
 	void StartDataManifestScan(const vector<bool> &matching_manifests, idx_t filter_count) override;
 	void ReadDeleteManifests(const vector<idx_t> &manifest_indexes, idx_t filter_count) override;
