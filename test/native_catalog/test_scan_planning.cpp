@@ -5,6 +5,7 @@
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -648,6 +649,120 @@ TEST_CASE("Iceberg deletion vector blobs that are cut short or padded are refuse
 	Store<uint32_t>(BSwap(static_cast<uint32_t>(blob.size() - 2 * sizeof(uint32_t))), blob.data());
 	REQUIRE_THROWS_WITH(IcebergDeletionVectorData::FromBlob(file, blob.data(), blob.size()),
 	                    Catch::Matchers::Contains("4 bytes after its bitmaps"));
+}
+
+TEST_CASE("Iceberg deletion vector filters agree with the vector from every thread", "[iceberg_planning]") {
+	//! Bitmap 0 holds rows below 2^32 and bitmap 1 rows from 2^32 on, so one batch can cross the boundary
+	const int64_t boundary = int64_t(1) << 32;
+	unordered_map<int32_t, roaring::Roaring> bitmaps;
+	bitmaps.emplace(0, roaring::Roaring {3, 4, 5000, 4294967293u});
+	bitmaps.emplace(1, roaring::Roaring {2, 100});
+	auto blob = IcebergDeletionVectorData::ToBlob(bitmaps);
+	auto data = IcebergDeletionVectorData::FromBlob(IcebergFileIdentity("data.parquet"), blob.data(), blob.size());
+	auto filter = data->ToFilter();
+
+	auto is_deleted = [&](int64_t row) {
+		return row == 3 || row == 4 || row == 5000 || row == boundary - 3 || row == boundary + 2 ||
+		       row == boundary + 100;
+	};
+	struct Range {
+		int64_t start;
+		idx_t count;
+	};
+	const vector<Range> ranges {{0, 2048}, {4096, 2048}, {boundary - 5, 10}, {boundary - 3, 1}, {boundary + 90, 20}};
+
+	atomic<bool> failed(false);
+	vector<std::thread> threads;
+	for (idx_t thread = 0; thread < 8; thread++) {
+		threads.emplace_back([&] {
+			for (idx_t round = 0; round < 200; round++) {
+				for (auto &range : ranges) {
+					SelectionVector selection;
+					auto kept = filter->Filter(range.start, range.count, selection);
+					idx_t expected = 0;
+					for (idx_t i = 0; i < range.count; i++) {
+						if (is_deleted(range.start + NumericCast<int64_t>(i))) {
+							continue;
+						}
+						if (expected >= kept || selection.get_index(expected) != i) {
+							failed = true;
+							return;
+						}
+						expected++;
+					}
+					if (expected != kept) {
+						failed = true;
+						return;
+					}
+				}
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	REQUIRE(!failed);
+}
+
+namespace {
+
+//! Counts the reads of the files it opens
+class CountingFileSystem : public LocalFileSystem {
+public:
+	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		reads++;
+		LocalFileSystem::Read(handle, buffer, nr_bytes, location);
+	}
+
+	atomic<idx_t> reads {0};
+};
+
+} // namespace
+
+TEST_CASE("Iceberg Puffin footers are read once for all the vectors of a file", "[iceberg_planning]") {
+	CountingFileSystem fs;
+	auto directory = fs.JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
+	                             "puffin-footer-" + UUID::ToString(UUID::GenerateRandomUUID()));
+	fs.CreateDirectoriesRecursive(directory);
+	auto path = fs.JoinPath(directory, "vectors.puffin");
+
+	unordered_map<int32_t, roaring::Roaring> bitmaps;
+	bitmaps.emplace(0, roaring::Roaring {1, 2, 3});
+	auto blob = IcebergDeletionVectorData::ToBlob(bitmaps);
+	{
+		IcebergPuffinWriter writer(fs, path);
+		for (idx_t i = 0; i < 5; i++) {
+			IcebergPuffinBlobMetadata metadata;
+			metadata.type = "deletion-vector-v1";
+			writer.WriteBlob(blob, std::move(metadata));
+		}
+		writer.Finish();
+	}
+
+	IcebergPuffinFooterCache cache;
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	auto &first = cache.Get(fs, *handle, path);
+	REQUIRE(std::holds_alternative<IcebergPuffinFileFooter>(first));
+	CHECK(std::get<IcebergPuffinFileFooter>(first).file_metadata.blobs.size() == 5);
+	auto reads_for_one_footer = fs.reads.load();
+	CHECK(reads_for_one_footer > 0);
+
+	vector<std::thread> threads;
+	for (idx_t thread = 0; thread < 4; thread++) {
+		threads.emplace_back([&] {
+			auto other_handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+			for (idx_t i = 0; i < 20; i++) {
+				auto &footer = cache.Get(fs, *other_handle, path);
+				CHECK(std::get<IcebergPuffinFileFooter>(footer).file_metadata.blobs.size() == 5);
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	//! No further read of the file: the footer came from the cache every time
+	CHECK(fs.reads.load() == reads_for_one_footer);
+	fs.RemoveDirectory(directory);
 }
 
 TEST_CASE("Iceberg delete candidate buckets preserve paths partitions and conservative fallbacks",

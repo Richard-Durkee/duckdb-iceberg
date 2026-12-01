@@ -166,6 +166,7 @@ idx_t IcebergDeletionVector::Filter(row_t start_row_index, idx_t count, Selectio
 	result_sel.Initialize(STANDARD_VECTOR_SIZE);
 	idx_t selection_idx = 0;
 
+	//! The filter is shared by the scan threads of one data file, so the lookup state is local to each call
 	auto &bitmaps = data->bitmaps;
 	idx_t offset = 0;
 	while (offset < count) {
@@ -176,25 +177,14 @@ idx_t IcebergDeletionVector::Filter(row_t start_row_index, idx_t count, Selectio
 		//! FIXME: How do we test this? These offsets are **huge**
 		const idx_t next_offset = MinValue<idx_t>(start_row_index + count, next_high_boundary) - start_row_index;
 
-		lock_guard<mutex> guard(lock);
-		//! Update the state
-		if (!current_high || *current_high != high) {
-			auto it = bitmaps.find(high);
-			if (it == bitmaps.end()) {
-				current_bitmap = nullptr;
-			} else {
-				current_bitmap = it->second;
-				bulk_context = roaring::BulkContext();
-			}
-			current_high = high;
-		}
-
-		if (!current_bitmap) {
+		auto it = bitmaps.find(high);
+		if (it == bitmaps.end()) {
 			for (idx_t i = offset; i < next_offset; ++i) {
 				result_sel.set_index(selection_idx++, i);
 			}
 		} else {
-			const roaring::Roaring &bitmap = *current_bitmap;
+			const roaring::Roaring &bitmap = it->second;
+			roaring::BulkContext bulk_context;
 			for (idx_t i = offset; i < next_offset; ++i) {
 				uint32_t low_bits = static_cast<uint32_t>((start_row_index + i) & 0xFFFFFFFF);
 				const bool is_deleted = bitmap.containsBulk(bulk_context, low_bits);

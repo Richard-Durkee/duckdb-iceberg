@@ -5,6 +5,7 @@
 #include "core/deletes/iceberg_delete_data.hpp"
 #include "core/deletes/iceberg_equality_delete.hpp"
 #include "core/deletes/iceberg_delete_file.hpp"
+#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
 
 #include <condition_variable>
 
@@ -18,6 +19,27 @@ struct IcebergDeletePlan {
 	unique_ptr<DeleteFilter> positional_deletes;
 };
 
+//! The footers of the Puffin files read during one scan. A DELETE writes its deletion vectors into one or more
+//! Puffin files, so many vectors share a footer, and each vector is loaded by its own scan task. Without the cache
+//! the footer of a file is read once per vector.
+class IcebergPuffinFooterCache {
+public:
+	//! Returns the footer of the file, reading it on the first call. Concurrent callers for one file wait for that
+	//! read. A file is identified by its path: Puffin files are immutable and one scan reads them with one secret.
+	//! A read that throws is not cached, so the next caller reads again.
+	const IcebergPuffinFileFooterResult &Get(FileSystem &fs, FileHandle &handle, const string &path);
+
+private:
+	struct Entry {
+		mutex lock;
+		bool has_result = false;
+		IcebergPuffinFileFooterResult result;
+	};
+
+	mutex lock;
+	unordered_map<string, shared_ptr<Entry>> entries;
+};
+
 //! Only execution dependencies: no manifest discovery, filtering, or scan-plan provider.
 struct IcebergDeleteExecutionContext {
 	ClientContext &context;
@@ -26,6 +48,8 @@ struct IcebergDeleteExecutionContext {
 	const IcebergOptions &options;
 	const IcebergTableMetadata &metadata;
 	IcebergFileSecret file_secret;
+	//! Shares Puffin footers between the scan tasks of one scan. Reads the footer every time when null.
+	IcebergPuffinFooterCache *puffin_footers = nullptr;
 };
 
 class TaskExecutor;
@@ -85,6 +109,7 @@ public:
 	shared_ptr<IcebergDeleteData> GetExistingPositionalDeleteData(const string &file_path) const;
 
 private:
+	IcebergPuffinFooterCache puffin_footers;
 	mutable mutex lock;
 	//! Assembled task results retained for DELETE/UPDATE, never used to filter another task.
 	position_delete_map_t positional_delete_data;

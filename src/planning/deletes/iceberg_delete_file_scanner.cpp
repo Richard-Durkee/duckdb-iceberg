@@ -23,13 +23,40 @@
 
 namespace duckdb {
 
+const IcebergPuffinFileFooterResult &IcebergPuffinFooterCache::Get(FileSystem &fs, FileHandle &handle,
+                                                                   const string &path) {
+	shared_ptr<Entry> entry;
+	{
+		lock_guard<mutex> guard(lock);
+		auto &slot = entries[path];
+		if (!slot) {
+			slot = make_shared_ptr<Entry>();
+		}
+		entry = slot;
+	}
+	lock_guard<mutex> guard(entry->lock);
+	if (!entry->has_result) {
+		entry->result = IcebergPuffinReader::ReadFooter(fs, handle, path);
+		entry->has_result = true;
+	}
+	//! The entry is never erased and its result never changes once it is set
+	return entry->result;
+}
+
 namespace {
 
 using PuffinDeletionVectorVerificationResult = std::variant<std::monostate, string>;
 
-static PuffinDeletionVectorVerificationResult VerifyPuffinDeletionVector(FileSystem &fs, FileHandle &handle,
-                                                                         int64_t content_offset, int64_t content_size) {
-	auto footer_result = IcebergPuffinReader::ReadFooter(fs, handle, handle.GetPath());
+static PuffinDeletionVectorVerificationResult VerifyPuffinDeletionVector(const IcebergDeleteExecutionContext &context,
+                                                                         FileHandle &handle, int64_t content_offset,
+                                                                         int64_t content_size) {
+	auto &fs = context.fs;
+	IcebergPuffinFileFooterResult own_footer_result;
+	if (!context.puffin_footers) {
+		own_footer_result = IcebergPuffinReader::ReadFooter(fs, handle, handle.GetPath());
+	}
+	auto &footer_result =
+	    context.puffin_footers ? context.puffin_footers->Get(fs, handle, handle.GetPath()) : own_footer_result;
 	if (auto error = std::get_if<string>(&footer_result)) {
 		return *error;
 	}
@@ -86,7 +113,7 @@ static void ScanPuffinFile(const IcebergDeleteExecutionContext &context, const I
 	Value skip_verification;
 	if (!context.context.TryGetCurrentSetting(SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE, skip_verification) ||
 	    !skip_verification.GetValue<bool>()) {
-		auto verification_result = VerifyPuffinDeletionVector(context.fs, *file_handle, offset, length);
+		auto verification_result = VerifyPuffinDeletionVector(context, *file_handle, offset, length);
 		if (auto error = std::get_if<string>(&verification_result)) {
 			throw InvalidConfigurationException("%s. Older versions of DuckDB wrote deletion vector files as bare "
 			                                    "blobs. To read those files, run \"SET "
@@ -482,9 +509,13 @@ IcebergDeleteExecutionState::GetExistingPositionalDeleteData(const string &file_
 	return entry == positional_delete_data.end() ? nullptr : entry->second;
 }
 
-IcebergDeletePlan IcebergDeleteExecutionState::ProcessDeletes(const IcebergDeleteExecutionContext &context,
+IcebergDeletePlan IcebergDeleteExecutionState::ProcessDeletes(const IcebergDeleteExecutionContext &caller_context,
                                                               const string &data_file_path,
                                                               const vector<IcebergDeleteFile> &descriptors) {
+	// The delete files read for this state share their Puffin footers. The read tasks use this copy and have all
+	// finished by the time it goes out of scope.
+	IcebergDeleteExecutionContext context = caller_context;
+	context.puffin_footers = &puffin_footers;
 	IcebergDeletePlan result;
 	vector<IcebergDeleteScanEntry> scan_entries;
 	vector<shared_ptr<IcebergDeleteFileLoadState>> required_loads;

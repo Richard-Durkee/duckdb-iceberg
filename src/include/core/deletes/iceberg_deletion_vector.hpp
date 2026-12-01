@@ -3,7 +3,6 @@
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "core/deletes/iceberg_delete_data.hpp"
 #include <roaring/roaring.hh>
-#include "duckdb/common/mutex.hpp"
 
 namespace duckdb {
 
@@ -39,15 +38,6 @@ public:
 public:
 	//! Immutable state of the deletion vector
 	shared_ptr<const IcebergDeletionVectorData> data;
-
-	//! Lock to protect the mutable cache state,
-	//! since this instance can be shared by multiple threads
-	mutex lock;
-	//! State shared between Filter calls
-	roaring::BulkContext bulk_context;
-	optional_ptr<const roaring::Roaring> current_bitmap = nullptr;
-	//! High bits of the current bitmap (the key in the map)
-	optional<int32_t> current_high;
 };
 
 } // namespace duckdb
