@@ -1337,6 +1337,7 @@ IcebergCopyToFile &IcebergInsert::PlanCopyForInsert(ClientContext &context, Phys
 	                          .Cast<IcebergCopyToFile>();
 
 	physical_copy.ApplyCopyOptions(copy_options);
+	physical_copy.remove_files_on_failure = copy_input.remove_files_on_failure;
 	if (plan) {
 		physical_copy.children.push_back(*plan);
 	}
@@ -1383,6 +1384,7 @@ PhysicalOperator &IcebergCatalog::PlanInsert(ClientContext &context, PhysicalPla
 
 	// Create Copy Info
 	IcebergCopyInput copy_input(context, table_metadata, schema);
+	copy_input.remove_files_on_failure = table_entry.table_info.catalog.attach_options.remove_files_on_delete;
 	auto &insert = planner.Make<IcebergInsert>(op, updated_table_entry, op.column_index_map);
 	auto &physical_copy = IcebergInsert::PlanCopyForInsert(context, planner, copy_input, plan);
 	insert.children.push_back(physical_copy);

@@ -264,6 +264,7 @@ PhysicalOperator &IcebergCatalog::PlanUpdate(ClientContext &context, PhysicalPla
 	// Plan the copy operator with update_op as child.
 	// PlanCopyForInsert will add a partition projection on top if needed.
 	IcebergCopyInput copy_input(context, table_metadata, schema);
+	copy_input.remove_files_on_failure = table_entry.table_info.catalog.attach_options.remove_files_on_delete;
 	if (table_metadata.iceberg_version >= 3) {
 		copy_input.virtual_columns = IcebergInsertVirtualColumns::WRITE_ROW_ID;
 	}

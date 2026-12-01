@@ -92,6 +92,10 @@ void IcebergCopyToFile::EnsureTableCreated(ClientContext &context) const {
 	auto &table_metadata = ic_table.table_info.GetMetadata();
 	auto &table_schema = table_metadata.GetLatestSchema();
 
+	// The files of a CTAS have fresh names, so a statement that fails after writing some (a timeout, for one)
+	// removes them: nothing references them. A catalog that rejects deletes keeps its remote files.
+	op.remove_files_on_failure = ic_table.table_info.catalog.attach_options.remove_files_on_delete;
+
 	// Replace the plan-time options, which were derived from placeholder metadata without a location.
 	IcebergCopyInput copy_input(context, table_metadata, table_schema);
 	auto copy_options = IcebergInsert::GetCopyOptions(context, copy_input);

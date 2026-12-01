@@ -42,6 +42,10 @@ public:
 	IcebergInsertVirtualColumns virtual_columns = IcebergInsertVirtualColumns::NONE;
 	//! For CREATE TABLE AS: what to create, and (via its `schema`) where.
 	unique_ptr<BoundCreateTableInfo> ctas_info;
+	//! Whether a statement that fails while writing removes the data files it wrote, also on remote storage. The
+	//! data files get unique names, so none of them can exist before the statement. Set from the catalog option
+	//! 'remove_files_on_delete' by the callers that know the table; a CTAS sets it once the table exists.
+	bool remove_files_on_failure = false;
 };
 
 struct IcebergCopyOptions {
