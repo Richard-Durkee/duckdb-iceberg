@@ -154,7 +154,8 @@ void IcebergScanPlanner::InitializeView(annotated_lock_guard<annotated_mutex> &g
 		return;
 	}
 	GetScanPlanProvider().LoadManifestList();
-	IcebergFilePruner pruner(context, GetMetadata(), GetSchema(), table_filters);
+	data_file_pruner = make_uniq<IcebergFilePruner>(context, GetMetadata(), GetSchema(), table_filters);
+	auto &pruner = *data_file_pruner;
 	auto &committed_data = GetScanPlanProvider().DataManifests();
 	for (auto &manifest : committed_data) {
 		data_manifests.emplace_back(data_manifests.size(), manifest);
@@ -241,9 +242,8 @@ IcebergScanPlanner::GetDataFile(idx_t file_id, annotated_lock_guard<annotated_mu
 			    transaction_data->IsFileInvalidated({data_file.file_path, data_file.content_offset})) {
 				continue;
 			}
-			if (table_filters.HasFilters() &&
-			    IcebergFilePruner(context, GetMetadata(), GetSchema(), table_filters)
-			            .FileMatchesFilter(manifest_file, manifest_entry) == IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
+			if (table_filters.HasFilters() && data_file_pruner->FileMatchesFilter(manifest_file, manifest_entry) ==
+			                                      IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
 				continue;
 			}
 			if (StringUtil::CIEquals(data_file.file_format, "puffin")) {

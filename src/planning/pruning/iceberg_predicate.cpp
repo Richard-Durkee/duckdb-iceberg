@@ -19,6 +19,8 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "iceberg_logging.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/geometry_stats.hpp"
 
@@ -28,20 +30,33 @@ namespace {
 
 struct BoundExpressionReplacer : public LogicalOperatorVisitor {
 public:
-	BoundExpressionReplacer(const Value &val) : val(val) {
+	//! With `try_cast`, a value that cannot be cast to the column's type, or any other column reference, sets `failed`
+	//! instead of throwing.
+	BoundExpressionReplacer(const Value &val, bool try_cast = false) : val(val), try_cast(try_cast) {
 	}
 
 public:
 	unique_ptr<Expression> VisitReplace(BoundReferenceExpression &expr, unique_ptr<Expression> *expr_ptr) override {
 		if (expr.Index() != 0) {
+			failed = try_cast;
 			return nullptr;
 		}
 		auto &return_type = expr.GetReturnType();
+		if (try_cast) {
+			auto cast = val.DefaultTryCastAs(return_type);
+			if (!cast) {
+				failed = true;
+				return nullptr;
+			}
+			return make_uniq<BoundConstantExpression>(*cast);
+		}
 		return make_uniq<BoundConstantExpression>(val.DefaultCastAs(return_type, true));
 	}
 
 public:
 	const Value &val;
+	bool try_cast;
+	bool failed = false;
 };
 
 } // namespace
@@ -468,9 +483,113 @@ static IcebergMetricsMatch MatchComparison(const Value &constant, ExpressionType
 	           : IcebergMetricsMatch::ROWS_MIGHT_MATCH;
 }
 
+//! Only references to the filtered column (index 0) and constants may remain once the column is replaced.
+static bool CanEvaluateOnSingleValue(const Expression &expr) {
+	if (expr.IsVolatile() || expr.HasSubquery() || expr.HasParameter()) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_REF:
+		return expr.Cast<BoundReferenceExpression>().Index() == 0;
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_PARAMETER:
+	case ExpressionClass::BOUND_WINDOW:
+	case ExpressionClass::BOUND_AGGREGATE:
+		return false;
+	default:
+		break;
+	}
+	bool supported = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (supported && !CanEvaluateOnSingleValue(child)) {
+			supported = false;
+		}
+	});
+	return supported;
+}
+
+static bool EvaluateOnSingleValue(ClientContext &context, const Expression &expr, const Value &value) {
+	//! TryEvaluateScalar catches its own errors; the try/catch covers the copy and the visitor.
+	try {
+		BoundExpressionReplacer replacer(value, true);
+		auto copy = expr.Copy();
+		replacer.VisitExpression(&copy);
+		if (replacer.failed) {
+			return false;
+		}
+		Value result;
+		if (!ExpressionExecutor::TryEvaluateScalar(context, *copy, result)) {
+			return false;
+		}
+		return result.IsNull() || (result.type().id() == LogicalTypeId::BOOLEAN && !BooleanValue::Get(result));
+	} catch (InterruptException &) {
+		//! A cancelled query must stop, not keep the file
+		throw;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//! When the bounds prove that every row of a file holds one non-NULL value (a file's own metrics, an identity
+//! partition value or a manifest summary), a deterministic filter can be evaluated on that value. This covers wrapped
+//! columns such as upper(col) or CAST(col AS VARCHAR). It never claims a match; any doubt keeps the file.
+static bool CannotMatchSingleValue(ClientContext &context, const Expression &expr, const IcebergPredicateStats &stats,
+                                   const IcebergTransform &transform,
+                                   optional_ptr<IcebergSingleValueFilterCache> cache) {
+	if (transform.Type() != IcebergTransformType::IDENTITY) {
+		//! The bounds of other transforms describe the transformed value, not the column.
+		return false;
+	}
+	if (!stats.lower_bound || !stats.upper_bound || stats.has_null || !stats.has_not_null) {
+		return false;
+	}
+	auto &lower = *stats.lower_bound;
+	auto &upper = *stats.upper_bound;
+	if (lower.IsNull() || upper.IsNull() || lower.type() != upper.type() || lower.type().IsNested() ||
+	    lower.type().id() == LogicalTypeId::VARIANT || lower.type().id() == LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	if (!Value::NotDistinctFrom(lower, upper)) {
+		return false;
+	}
+	if (lower.type().IsFloating()) {
+		//! NaN rows are not described by the bounds. Zero is never decided from them either, since a file can hold
+		//! both 0.0 and -0.0 under the bounds [0.0, 0.0] and they render and divide differently.
+		if (IsNaN(lower) || !stats.has_nan || *stats.has_nan || lower.GetValue<double>() == 0.0) {
+			return false;
+		}
+	}
+	if (!cache) {
+		return CanEvaluateOnSingleValue(expr) && EvaluateOnSingleValue(context, expr, lower);
+	}
+	{
+		lock_guard<mutex> guard(cache->lock);
+		auto entry_it = cache->entries.find(&expr);
+		if (entry_it == cache->entries.end()) {
+			entry_it = cache->entries.emplace(&expr, IcebergSingleValueFilterCache::Entry()).first;
+			entry_it->second.evaluable = CanEvaluateOnSingleValue(expr);
+		}
+		if (!entry_it->second.evaluable) {
+			return false;
+		}
+		auto result_it = entry_it->second.cannot_match.find(lower);
+		if (result_it != entry_it->second.cannot_match.end()) {
+			return result_it->second;
+		}
+	}
+	//! Evaluated outside the lock; a thread racing on the same value repeats the work and stores the same answer.
+	auto result = EvaluateOnSingleValue(context, expr, lower);
+	DUCKDB_LOG(context, IcebergLogType, "Iceberg Filter Pushdown, evaluated filter '%s' on the single value %s: %s",
+	           expr.ToString(), lower.ToString(), result ? "no row can match" : "rows might match");
+	lock_guard<mutex> guard(cache->lock);
+	cache->entries[&expr].cannot_match.emplace(lower, result);
+	return result;
+}
+
 static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const unique_ptr<Expression> &expr_p,
                                                  const IcebergPredicateStats &stats, const IcebergTransform &transform,
-                                                 bool evaluate_strict) {
+                                                 bool evaluate_strict,
+                                                 optional_ptr<IcebergSingleValueFilterCache> cache) {
 	auto &expr = *expr_p;
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &compare_expr = expr.Cast<BoundFunctionExpression>();
@@ -504,7 +623,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 				                                        stats, transform));
 			}
 		}
-		return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+		return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 	}
 
 	switch (expr.GetExpressionClass()) {
@@ -514,7 +633,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 			//! OR can't match when no child can, and must match when one child must
 			auto result = IcebergMetricsMatch::ROWS_CANNOT_MATCH;
 			for (auto &child : conjunction.GetChildren()) {
-				auto child_result = MatchBoundsExpression(context, child, stats, transform, evaluate_strict);
+				auto child_result = MatchBoundsExpression(context, child, stats, transform, evaluate_strict, cache);
 				if (child_result == IcebergMetricsMatch::ROWS_MUST_MATCH) {
 					return IcebergMetricsMatch::ROWS_MUST_MATCH;
 				}
@@ -529,7 +648,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 		}
 		auto result = IcebergMetricsMatch::ROWS_MUST_MATCH;
 		for (auto &child : conjunction.GetChildren()) {
-			auto child_result = MatchBoundsExpression(context, child, stats, transform, evaluate_strict);
+			auto child_result = MatchBoundsExpression(context, child, stats, transform, evaluate_strict, cache);
 			if (child_result == IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
 				return IcebergMetricsMatch::ROWS_CANNOT_MATCH;
 			}
@@ -551,8 +670,8 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 			//! See duckdb/duckdb-iceberg#464
 			if (bound_operator_expr.GetChildren().size() != 1 ||
 			    !IsDirectReference(*bound_operator_expr.GetChildren()[0])) {
-				//! We can't evaluate expressions that aren't direct column references
-				return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+				//! Only a single-valued file can be tested through the expression
+				return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 			}
 			//! As Java's StrictEvalVisitor: IS NULL holds for every row when the column holds only NULLs, IS NOT NULL
 			//! when it holds none. A live partition value or the file's null counts can prove either case.
@@ -573,7 +692,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 		case ExpressionType::COMPARE_IN: {
 			if (bound_operator_expr.GetChildren().empty() ||
 			    !IsDirectReference(*bound_operator_expr.GetChildren()[0])) {
-				return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+				return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 			}
 			for (idx_t i = 1; i < bound_operator_expr.GetChildren().size(); i++) {
 				if (bound_operator_expr.GetChildren()[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
@@ -594,11 +713,11 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 		case ExpressionType::OPERATOR_NOT: {
 			if (bound_operator_expr.GetChildren().size() != 1 ||
 			    bound_operator_expr.GetChildren()[0]->GetExpressionType() != ExpressionType::COMPARE_IN) {
-				return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+				return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 			}
 			auto &in_children = bound_operator_expr.GetChildren()[0]->Cast<BoundOperatorExpression>().GetChildren();
 			if (in_children.empty() || !IsDirectReference(*in_children[0])) {
-				return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+				return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 			}
 			for (idx_t i = 1; i < in_children.size(); i++) {
 				if (in_children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
@@ -613,7 +732,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 			return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
 		}
 		default:
-			return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+			return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 		}
 	}
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -627,7 +746,7 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
 			if (data.child_filter_expr) {
 				return WithoutStrictMatch(
-				    MatchBoundsExpression(context, data.child_filter_expr, stats, transform, evaluate_strict));
+				    MatchBoundsExpression(context, data.child_filter_expr, stats, transform, evaluate_strict, cache));
 			}
 			//! child filter wasn't populated (yet?) for some reason, just be conservative
 			return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
@@ -636,13 +755,16 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
 			if (data.child_filter_expr) {
 				return WithoutStrictMatch(
-				    MatchBoundsExpression(context, data.child_filter_expr, stats, transform, evaluate_strict));
+				    MatchBoundsExpression(context, data.child_filter_expr, stats, transform, evaluate_strict, cache));
 			}
 			//! child filter wasn't populated (yet?) for some reason, just be conservative
 			return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
 		}
 		if (transform.Type() != IcebergTransformType::IDENTITY) {
 			return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+		}
+		if (CannotMatchSingleValue(context, expr, stats, transform, cache)) {
+			return IcebergMetricsMatch::ROWS_CANNOT_MATCH;
 		}
 		shared_ptr<BaseStatistics> column_stats;
 		if (!stats.has_not_null || stats.BoundsAreNull()) {
@@ -674,15 +796,16 @@ static IcebergMetricsMatch MatchBoundsExpression(ClientContext &context, const u
 		                     result != FilterPropagateResult::FILTER_FALSE_OR_NULL);
 	}
 	default:
-		//! Conservative approach: we don't know what this is, just say it doesn't filter anything
-		return IcebergMetricsMatch::ROWS_MIGHT_MATCH;
+		//! Conservative approach: we don't know what this is, so only a single-valued file can be tested
+		return InclusiveOnly(!CannotMatchSingleValue(context, expr, stats, transform, cache));
 	}
 }
 
 IcebergMetricsMatch IcebergPredicate::MatchBounds(ClientContext &context, const ExpressionFilter &filter,
                                                   const IcebergPredicateStats &stats, const IcebergTransform &transform,
-                                                  bool evaluate_strict) {
-	return MatchBoundsExpression(context, filter.expr, stats, transform, evaluate_strict);
+                                                  bool evaluate_strict,
+                                                  optional_ptr<IcebergSingleValueFilterCache> cache) {
+	return MatchBoundsExpression(context, filter.expr, stats, transform, evaluate_strict, cache);
 }
 
 } // namespace duckdb

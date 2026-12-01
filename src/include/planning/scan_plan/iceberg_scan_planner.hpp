@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "planning/pruning/iceberg_file_pruner.hpp"
 #include "duckdb/common/types/batched_data_collection.hpp"
 #include "duckdb/function/partition_stats.hpp"
 
@@ -94,6 +95,8 @@ private:
 	IcebergTableFilters table_filters;
 
 	mutable bool view_initialized DUCKDB_GUARDED_BY(shared_state->lock) = false;
+	//! Built by InitializeView and reused for every data file, so that its filter cache is shared across files.
+	mutable unique_ptr<IcebergFilePruner> data_file_pruner DUCKDB_GUARDED_BY(shared_state->lock);
 	//! Written only by InitializeView under the planning lock, then immutable.
 	//! Completed delete content is owned by index handles, not these descriptors.
 	mutable vector<BoundIcebergManifestListEntry> delete_manifests;

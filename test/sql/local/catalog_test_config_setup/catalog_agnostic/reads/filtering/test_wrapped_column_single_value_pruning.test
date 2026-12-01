@@ -1,0 +1,364 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_wrapped_column_single_value_pruning.test
+# description: files whose column holds a single value are skipped for filters that wrap the column in an expression
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env SCAN_PLANNING_MODE client
+
+include test/sql/init_requires
+
+require icu
+
+statement ok
+SET threads=1;
+
+statement ok
+SET TimeZone='UTC';
+
+statement ok
+pragma enable_external_file_cache=false;
+
+statement ok
+drop table if exists my_datalake.default.wrapped_str;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_str (id int, category varchar) PARTITIONED BY (category);
+
+# One data file per partition value: alpha holds ids 1 and 2, beta id 3, gamma id 4 and a NULL partition id 5.
+statement ok
+insert into my_datalake.default.wrapped_str values (1, 'alpha'), (2, 'alpha'), (3, 'beta'), (4, 'gamma'), (5, NULL);
+
+# Wrapped identity partition column: only the beta file and the NULL partition file are read (a NULL partition has
+# no bounds, so it is never decided from them)
+query I
+select id from my_datalake.default.wrapped_str where upper(category) = 'BETA';
+----
+3
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where upper(category) = 'BETA';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+query I
+select id from my_datalake.default.wrapped_str where substr(category, 2, 2) = 'et';
+----
+3
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where substr(category, 2, 2) = 'et';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+# Only the NULL partition file is read
+query I
+select id from my_datalake.default.wrapped_str where upper(category) = 'ZZZ';
+----
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where upper(category) = 'ZZZ';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# IN, NOT and IS NULL over the wrapped column
+query I
+select id from my_datalake.default.wrapped_str where upper(category) in ('ALPHA', 'GAMMA') order by id;
+----
+1
+2
+4
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where upper(category) in ('ALPHA', 'GAMMA');
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 3\D.*
+
+query I
+select id from my_datalake.default.wrapped_str where not (upper(category) = 'BETA') order by id;
+----
+1
+2
+4
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where not (upper(category) = 'BETA');
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 3\D.*
+
+query I
+select id from my_datalake.default.wrapped_str where upper(category) is null;
+----
+5
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where upper(category) is null;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# A file whose bounds differ (alpha: ids 1 and 2) is read; the single-valued files are skipped
+query I
+select id from my_datalake.default.wrapped_str where cast(id as varchar) = '2';
+----
+2
+
+query II
+explain analyze select id from my_datalake.default.wrapped_str where cast(id as varchar) = '2';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# Evaluating the filter on the partition value 'x' fails (not a number). Pruning keeps that file instead of raising,
+# whichever of the two filters is applied first, and the id filter then skips it.
+statement ok
+drop table if exists my_datalake.default.wrapped_err;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_err (id int, p varchar) PARTITIONED BY (p);
+
+statement ok
+insert into my_datalake.default.wrapped_err values (1, '5'), (2, 'x');
+
+query I
+select id from my_datalake.default.wrapped_err where id = 1 and cast(p as integer) = 5;
+----
+1
+
+# A non-partition column holding NULLs next to one value is not single valued
+statement ok
+drop table if exists my_datalake.default.wrapped_nulls;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_nulls (n int);
+
+statement ok
+insert into my_datalake.default.wrapped_nulls values (7), (NULL);
+
+query I
+select count(*) from my_datalake.default.wrapped_nulls where cast(n as varchar) is null;
+----
+1
+
+query I
+select count(*) from my_datalake.default.wrapped_nulls where coalesce(n, 7) = 7;
+----
+2
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_nulls where coalesce(n, 7) = 8;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# Date, timestamp and timestamptz partition columns
+statement ok
+drop table if exists my_datalake.default.wrapped_time;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_time (id int, d date, ts timestamp, tstz timestamptz);
+
+statement ok
+ALTER TABLE my_datalake.default.wrapped_time SET PARTITIONED BY (d, ts, tstz);
+
+statement ok
+insert into my_datalake.default.wrapped_time values
+(1, date '2025-03-05', timestamp '2025-03-05 10:00:00', timestamptz '2025-03-05 10:00:00+00'),
+(2, date '2025-04-07', timestamp '2025-04-07 11:30:00', timestamptz '2025-04-07 11:30:00+00'),
+(3, date '2025-04-08', timestamp '2025-04-08 00:00:00', timestamptz '2025-04-08 00:00:00+00');
+
+query I
+select id from my_datalake.default.wrapped_time where cast(d as varchar) = '2025-03-05';
+----
+1
+
+query II
+explain analyze select id from my_datalake.default.wrapped_time where cast(d as varchar) = '2025-03-05';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+query I
+select id from my_datalake.default.wrapped_time where month(d) = 4 order by id;
+----
+2
+3
+
+query II
+explain analyze select id from my_datalake.default.wrapped_time where month(d) = 4;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+query I
+select id from my_datalake.default.wrapped_time where dayofweek(d) = 1;
+----
+2
+
+query II
+explain analyze select id from my_datalake.default.wrapped_time where dayofweek(d) = 1;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+query I
+select id from my_datalake.default.wrapped_time where cast(ts as varchar) = '2025-04-07 11:30:00';
+----
+2
+
+query II
+explain analyze select id from my_datalake.default.wrapped_time where cast(ts as varchar) = '2025-04-07 11:30:00';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+query I
+select id from my_datalake.default.wrapped_time where hour(tstz) = 11;
+----
+2
+
+query II
+explain analyze select id from my_datalake.default.wrapped_time where hour(tstz) = 11;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# NaN and signed zero are never decided from the bounds: the zero file has the bounds [-0.0, 0.0] and both values
+statement ok
+drop table if exists my_datalake.default.wrapped_float;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_float (id int, f double);
+
+statement ok
+insert into my_datalake.default.wrapped_float values (1, 'NaN'::double), (2, 'NaN'::double);
+
+statement ok
+insert into my_datalake.default.wrapped_float values (3, 0.0::double), (4, -(0.0::double));
+
+statement ok
+insert into my_datalake.default.wrapped_float values (5, 2.5);
+
+query I
+select id from my_datalake.default.wrapped_float where cast(f as varchar) = 'nan' order by id;
+----
+1
+2
+
+query I
+select id from my_datalake.default.wrapped_float where cast(f as varchar) = '-0.0';
+----
+4
+
+query I
+select id from my_datalake.default.wrapped_float where cast(f as varchar) = '0.0';
+----
+3
+
+query I
+select id from my_datalake.default.wrapped_float where 1 / f < 0;
+----
+4
+
+query I
+select id from my_datalake.default.wrapped_float where 1 / f > 0 order by id;
+----
+1
+2
+3
+5
+
+query I
+select id from my_datalake.default.wrapped_float where cast(f as varchar) = '2.5';
+----
+5
+
+# The NaN file and the signed zero file are kept; only they and the 2.5 file are read
+query II
+explain analyze select id from my_datalake.default.wrapped_float where cast(f as varchar) = '2.5';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 3\D.*
+
+# An infinite partition value is a valid single value; the zero partitions are never decided from their value
+statement ok
+drop table if exists my_datalake.default.wrapped_inf;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_inf (id int, f double) PARTITIONED BY (f);
+
+statement ok
+insert into my_datalake.default.wrapped_inf values (1, 0.0::double), (2, -(0.0::double)), (3, 'infinity'::double), (4, '-infinity'::double), (5, 2.5);
+
+query I
+select id from my_datalake.default.wrapped_inf where cast(f as varchar) = 'inf';
+----
+3
+
+query II
+explain analyze select id from my_datalake.default.wrapped_inf where cast(f as varchar) = 'inf';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 3\D.*
+
+query I
+select id from my_datalake.default.wrapped_inf where 1 / f < 0;
+----
+2
+
+query II
+explain analyze select id from my_datalake.default.wrapped_inf where 1 / f < 0;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+# The bounds of a non-identity transform describe the transformed value, not the column. Every id from 1 to 40 is
+# written, so the four bucket files have different id bounds and none of them is skipped.
+statement ok
+drop table if exists my_datalake.default.wrapped_bucket;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_bucket (id int, v int) PARTITIONED BY (bucket(4, id));
+
+statement ok
+insert into my_datalake.default.wrapped_bucket select range, range from range(1, 41);
+
+query I
+select id from my_datalake.default.wrapped_bucket where cast(id as varchar) = '7';
+----
+7
+
+query II
+explain analyze select id from my_datalake.default.wrapped_bucket where cast(id as varchar) = '7';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 4\D.*
+
+# The same for a month transform
+statement ok
+drop table if exists my_datalake.default.wrapped_month;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_month (id int, d date) PARTITIONED BY (month(d));
+
+statement ok
+insert into my_datalake.default.wrapped_month values
+(1, date '2025-03-05'), (2, date '2025-03-20'), (3, date '2025-04-07'), (4, date '2025-04-08'), (5, date '2025-05-01'), (6, date '2025-05-02');
+
+query I
+select id from my_datalake.default.wrapped_month where cast(d as varchar) = '2025-03-05';
+----
+1
+
+query II
+explain analyze select id from my_datalake.default.wrapped_month where cast(d as varchar) = '2025-03-05';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 3\D.*
+
+# A file that mixes NaN with one other value has the bounds of that value, so only the NaN count keeps it
+statement ok
+drop table if exists my_datalake.default.wrapped_nan_mix;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_nan_mix (id int, f double);
+
+statement ok
+insert into my_datalake.default.wrapped_nan_mix values (6, 2.5), (7, 'NaN'::double);
+
+query I
+select id from my_datalake.default.wrapped_nan_mix where cast(f as varchar) = 'nan';
+----
+7
+
+query II
+explain analyze select id from my_datalake.default.wrapped_nan_mix where cast(f as varchar) = 'nan';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*

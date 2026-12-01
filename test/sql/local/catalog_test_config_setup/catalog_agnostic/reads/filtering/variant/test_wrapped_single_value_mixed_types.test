@@ -1,0 +1,43 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/variant/test_wrapped_single_value_mixed_types.test
+# description: equal VARIANT bounds do not prove that every value of a path has one type
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env FORMAT_V3_SUPPORT
+
+require-env SCAN_PLANNING_MODE client
+
+require-env VARIANT_SUPPORT
+
+include test/sql/init_requires
+
+require icu
+
+require core_functions
+
+statement ok
+SET threads=1;
+
+statement ok
+drop table if exists my_datalake.default.variant_mixed_types;
+
+statement ok
+create table my_datalake.default.variant_mixed_types WITH ('format-version'='3') as from values
+(1, {'a': 1}::VARIANT),
+(2, {'a': 'x'}::VARIANT) t(id, variant_col);
+
+statement ok
+insert into my_datalake.default.variant_mixed_types values (3, {'a': 2}::VARIANT);
+
+# The first file has integer bounds [1, 1] for the path although one of its values is a string.
+query I
+select id from my_datalake.default.variant_mixed_types where variant_typeof(variant_col.a) = 'VARCHAR';
+----
+2
+
+# Both files stay in the scan
+query II
+explain analyze select id from my_datalake.default.variant_mixed_types where variant_typeof(variant_col.a) = 'VARCHAR';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*

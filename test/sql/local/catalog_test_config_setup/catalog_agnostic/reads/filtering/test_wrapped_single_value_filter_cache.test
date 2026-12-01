@@ -1,0 +1,117 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_wrapped_single_value_filter_cache.test
+# description: a wrapped filter is evaluated once per distinct partition value, shared by all files of a scan
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env SCAN_PLANNING_MODE client
+
+include test/sql/init_requires
+
+statement ok
+SET threads=1;
+
+statement ok
+pragma enable_external_file_cache=false;
+
+statement ok
+drop table if exists my_datalake.default.wrapped_cache;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_cache (id int, category varchar) PARTITIONED BY (category);
+
+# Ten files for each of the three partition values
+loop i 0 10
+
+statement ok
+insert into my_datalake.default.wrapped_cache values (${i}, 'alpha'), (${i} + 100, 'alpha');
+
+statement ok
+insert into my_datalake.default.wrapped_cache values (${i} + 200, 'beta');
+
+statement ok
+insert into my_datalake.default.wrapped_cache values (${i} + 300, 'gamma');
+
+endloop
+
+statement ok
+CALL enable_logging('Iceberg');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA';
+----
+10
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 10\D.*
+
+# Two scans of 30 files, three distinct values each: one evaluation per value and scan, not one per file
+query I
+select count(*) from duckdb_logs() where type = 'Iceberg' and message like '%evaluated filter%';
+----
+6
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# Two different wrapped filters on the same column and values
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' or lower(category) = 'gamma';
+----
+20
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' or lower(category) = 'gamma';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 20\D.*
+
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' and lower(category) = 'beta';
+----
+10
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' and lower(category) = 'beta';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 10\D.*
+
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' and lower(category) = 'gamma';
+----
+0
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA' and lower(category) = 'gamma';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 0\D.*
+
+# The value 'beta' is false under one filter and true under the other, in two scans of one session
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'ALPHA';
+----
+20
+
+query I
+select count(*) from my_datalake.default.wrapped_cache where upper(category) = 'BETA';
+----
+10
+
+# Many files with several threads
+statement ok
+SET threads=4;
+
+query II
+select category, count(*) from my_datalake.default.wrapped_cache where upper(category) in ('ALPHA', 'GAMMA') group by category order by category;
+----
+alpha	20
+gamma	10
+
+query II
+explain analyze select count(*) from my_datalake.default.wrapped_cache where upper(category) in ('ALPHA', 'GAMMA');
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 20\D.*

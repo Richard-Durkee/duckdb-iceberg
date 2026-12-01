@@ -1,0 +1,106 @@
+# name: test/sql/local/iceberg_scans/pruning_wrapped_partition_column.test
+# description: data files are skipped for filters that wrap an identity partition column in an expression
+# group: [iceberg_scans]
+
+include test/sql/init_requires
+
+# One file per partition: partition_col 42 (user_id 12345) and 1337 (user_id 67890)
+statement ok
+CREATE VIEW t AS SELECT * FROM ICEBERG_SCAN('{WORKING_DIRECTORY}/data/persistent/partition_integer');
+
+query I
+SELECT user_id FROM t WHERE CAST(partition_col AS VARCHAR) = '1337';
+----
+67890
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM t WHERE CAST(partition_col AS VARCHAR) = '1337';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# The optimizer cannot fold these into a constant or a plain comparison
+query I
+SELECT user_id FROM t WHERE least(partition_col, 2000) = 5;
+----
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM t WHERE least(partition_col, 2000) = 5;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 0\D.*
+
+query I
+SELECT user_id FROM t WHERE least(partition_col, 2000) = 1337;
+----
+67890
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM t WHERE least(partition_col, 2000) = 1337;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# One side of the OR can match the 1337 file, the other none
+query I
+SELECT user_id FROM t WHERE least(partition_col, 2000) = 1337 OR least(partition_col, 2000) = 5;
+----
+67890
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM t WHERE least(partition_col, 2000) = 1337 OR least(partition_col, 2000) = 5;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# Both files match through different sides of the OR
+query I
+SELECT user_id FROM t WHERE least(partition_col, 2000) = 42 OR least(partition_col, 2000) = 1337 ORDER BY user_id;
+----
+12345
+67890
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM t WHERE least(partition_col, 2000) = 42 OR least(partition_col, 2000) = 1337;
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+# FLOAT partition values
+statement ok
+CREATE VIEW f AS SELECT * FROM ICEBERG_SCAN('{WORKING_DIRECTORY}/data/persistent/partition_float');
+
+query I
+SELECT user_id FROM f WHERE CAST(partition_col AS VARCHAR) = '1.23';
+----
+12345
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM f WHERE CAST(partition_col AS VARCHAR) = '1.23';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*
+
+# Files written under an earlier partition spec are decided by their own partition values
+statement ok
+CREATE VIEW h AS SELECT * FROM ICEBERG_SCAN('{WORKING_DIRECTORY}/data/persistent/hive_partitioned_table');
+
+query I
+SELECT user_id FROM h WHERE CAST(event_date AS VARCHAR) = '2024-01-03' ORDER BY user_id;
+----
+13579
+24680
+
+query II
+EXPLAIN ANALYZE SELECT user_id FROM h WHERE CAST(event_date AS VARCHAR) = '2024-01-03';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*
+
+# The metrics of the first file hold a single FLOAT value but no NaN count, so NaN rows cannot be ruled out
+statement ok
+CREATE VIEW m AS SELECT * FROM ICEBERG_SCAN('{WORKING_DIRECTORY}/data/persistent/add_columns_with_defaults/default.db/add_columns_with_defaults/metadata/00003-3f1801a5-7dfb-4072-b14a-39cd12f9279b.metadata.json');
+
+query I
+SELECT col1 FROM m WHERE CAST(col_float AS VARCHAR) = '0.34234' ORDER BY col1;
+----
+click
+purchase
+
+query II
+EXPLAIN ANALYZE SELECT col1 FROM m WHERE CAST(col_float AS VARCHAR) = '0.34234';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 2\D.*

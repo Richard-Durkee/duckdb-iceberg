@@ -1,0 +1,35 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/reads/filtering/test_wrapped_manifest_summary_pruning.test
+# description: a manifest summary with one bucket number is not the column value
+# group: [filtering]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+require-env SCAN_PLANNING_MODE client
+
+include test/sql/init_requires
+
+require icu
+
+statement ok
+SET threads=1;
+
+# One id in the whole manifest: its partition summary is a single bucket number, which is not the id
+statement ok
+drop table if exists my_datalake.default.wrapped_bucket_single;
+
+statement ok
+CREATE TABLE my_datalake.default.wrapped_bucket_single (id int, v int) PARTITIONED BY (bucket(4, id));
+
+statement ok
+insert into my_datalake.default.wrapped_bucket_single values (7, 1), (7, 2);
+
+query I
+select v from my_datalake.default.wrapped_bucket_single where cast(id as varchar) = '7' order by v;
+----
+1
+2
+
+query II
+explain analyze select v from my_datalake.default.wrapped_bucket_single where cast(id as varchar) = '7';
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\D.*

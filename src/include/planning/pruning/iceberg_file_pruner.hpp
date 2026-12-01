@@ -29,7 +29,8 @@ struct IcebergFilePruner {
 public:
 	IcebergFilePruner(ClientContext &context, const IcebergTableMetadata &metadata, const IcebergTableSchema &schema,
 	                  const IcebergTableFilters &table_filters)
-	    : context(context), metadata(metadata), schema(schema), table_filters(table_filters) {
+	    : context(context), metadata(metadata), schema(schema), table_filters(table_filters),
+	      single_value_cache(make_shared_ptr<IcebergSingleValueFilterCache>()) {
 	}
 
 	bool ManifestMatchesFilter(const IcebergManifestListEntry &entry) const;
@@ -71,6 +72,9 @@ private:
 	const IcebergTableMetadata &metadata;
 	const IcebergTableSchema &schema;
 	const IcebergTableFilters &table_filters;
+	//! Shared by the copies of this pruner. A caller that checks many files should reuse one pruner (the scan planner
+	//! does), since every new pruner starts with an empty cache.
+	shared_ptr<IcebergSingleValueFilterCache> single_value_cache;
 };
 
 } // namespace duckdb

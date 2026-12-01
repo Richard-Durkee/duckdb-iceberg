@@ -167,7 +167,8 @@ bool IcebergFilePruner::PartitionValuesMatchFilter(int32_t spec_id, const vector
 			stats.has_nan = nan_counts_it->second != 0;
 		}
 
-		auto match = IcebergPredicate::MatchBounds(context, *table_filter, stats, field.transform, evaluate_strict);
+		auto match = IcebergPredicate::MatchBounds(context, *table_filter, stats, field.transform, evaluate_strict,
+		                                           single_value_cache.get());
 		if (match == IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
 			auto partition_value_raw_str = stats.lower_bound ? stats.lower_bound->ToString() : "NULL";
 			auto partition_value_transformed_str =
@@ -327,8 +328,8 @@ IcebergMetricsMatch IcebergFilePruner::FileMatchesFilter(const IcebergManifest &
 		}
 
 		auto &filter = *entry.second;
-		auto match =
-		    IcebergPredicate::MatchBounds(context, filter, stats, IcebergTransform::Identity(), evaluate_strict);
+		auto match = IcebergPredicate::MatchBounds(context, filter, stats, IcebergTransform::Identity(),
+		                                           evaluate_strict, single_value_cache.get());
 		if (match == IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
 			DUCKDB_LOG(context, IcebergLogType,
 			           "Iceberg Filter Pushdown, skipped 'data_file': '%s', column '%s' with "
@@ -709,8 +710,8 @@ bool IcebergFilePruner::ManifestMatchesFilter(const IcebergManifestListEntry &en
 		stats.has_null = field_summary.contains_null;
 		stats.has_not_null = true;
 
-		if (IcebergPredicate::MatchBounds(context, *table_filter, stats, field.transform) ==
-		    IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
+		if (IcebergPredicate::MatchBounds(context, *table_filter, stats, field.transform, false,
+		                                  single_value_cache.get()) == IcebergMetricsMatch::ROWS_CANNOT_MATCH) {
 			DUCKDB_LOG(context, IcebergLogType,
 			           "Iceberg Filter Pushdown, skipped 'manifest_file': '%s', column '%s' with "
 			           "transform '%s', bounds [%s, %s] did not match filter: %s",
