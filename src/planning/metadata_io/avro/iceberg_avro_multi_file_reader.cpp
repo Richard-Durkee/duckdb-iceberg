@@ -612,6 +612,8 @@ shared_ptr<MultiFileList> IcebergAvroMultiFileReader::CreateFileList(ClientConte
 			const auto &file = manifest.GetFile();
 			auto full_path = options.allow_moved_paths ? IcebergUtils::GetFullPath(iceberg_path, file.manifest_path, fs)
 			                                           : file.manifest_path;
+			IcebergUtils::CheckPathUnderTableLocation(context, options, manifest_files_scan.metadata, iceberg_path,
+			                                          full_path, "manifest file");
 			open_files.emplace_back(full_path);
 			auto &file_info = open_files.back();
 			file_info.extended_info = make_uniq<ExtendedOpenFileInfo>();

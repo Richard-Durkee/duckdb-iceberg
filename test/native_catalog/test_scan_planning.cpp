@@ -16,6 +16,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "catalog/rest/api/iceberg_expression.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "common/iceberg_utils.hpp"
 #include "core/deletes/iceberg_deletion_vector.hpp"
 #include "core/expression/iceberg_value.hpp"
 #include "function/scan_planning/iceberg_row_filter.hpp"
@@ -2995,6 +2996,46 @@ TEST_CASE("Iceberg missing variant metrics do not hide another column's non-matc
 		SetIntegerMetrics(entry.data_file, integer_id, 20, 20);
 		REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == IcebergMetricsMatch::ROWS_MIGHT_MATCH);
 	}
+}
+
+TEST_CASE("Iceberg paths from table metadata are under the table location", "[iceberg_planning]") {
+	auto under = [](const string &location, const string &path) {
+		return IcebergUtils::IsPathUnderLocation(location, path);
+	};
+	REQUIRE(under("s3://bucket/warehouse/table", "s3://bucket/warehouse/table/data/file.parquet"));
+	REQUIRE(under("s3://bucket/warehouse/table/", "s3://bucket/warehouse/table/data/file.parquet"));
+	REQUIRE(under("s3://bucket", "s3://bucket/file.parquet"));
+	REQUIRE(under("/warehouse/table", "/warehouse/table/metadata/m0.avro"));
+	REQUIRE(under("warehouse/table", "warehouse/table/data/file.parquet"));
+	//! The scheme aliases of S3 are the same scheme
+	REQUIRE(under("s3://bucket/table", "s3a://bucket/table/data/file.parquet"));
+	REQUIRE(under("s3n://bucket/table", "s3://bucket/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "S3://bucket/table/data/file.parquet"));
+	//! Another bucket, case sensitive bucket and key, and other schemes
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://other/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://Bucket/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/Table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "gs://bucket/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "/bucket/table/data/file.parquet"));
+	REQUIRE_FALSE(under("/warehouse/table", "warehouse/table/data/file.parquet"));
+	//! The prefix has to end on a path segment
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table2/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket"));
+	//! A path can name another object than the one a prefix check sees
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table/../other/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table/./data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table/data/file.parquet?versionId=1"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table/data/file.parquet#fragment"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket/table//data/../file.parquet"));
+	//! Empty segments are kept as written, as "a//b" and "a/b" are different object keys
+	REQUIRE(under("s3://bucket/table", "s3://bucket/table//file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table//", "s3://bucket/table/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", "s3://bucket@other/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table/../other", "s3://bucket/table/../other/data/file.parquet"));
+	REQUIRE_FALSE(under("", "s3://bucket/table/data/file.parquet"));
+	REQUIRE_FALSE(under("s3://bucket/table", ""));
 }
 
 int main(int argc, char **argv) {

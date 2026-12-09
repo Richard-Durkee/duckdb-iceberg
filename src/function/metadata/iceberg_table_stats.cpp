@@ -191,6 +191,7 @@ static unique_ptr<FunctionData> IcebergTableStatsBind(ClientContext &context, Ta
 			continue;
 		}
 		auto path = resolved.ResolveStatisticsPath(file.path, options, fs);
+		IcebergUtils::CheckPathUnderLocation(context, resolved.table_location, path, "statistics file");
 		for (auto &blob : ReadStatisticsBlobs(fs, resolved.file_secret, file, path)) {
 			IcebergTableStatsEntry entry;
 			entry.statistics_snapshot_id = file.snapshot_id;

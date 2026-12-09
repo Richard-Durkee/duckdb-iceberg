@@ -9,6 +9,7 @@
 #include "planning/metadata_io/avro/avro_scan.hpp"
 #include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
 #include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
+#include "common/iceberg_utils.hpp"
 #include "iceberg_options.hpp"
 
 #include <algorithm>
@@ -138,6 +139,17 @@ ExpiredSnapshotFiles PlanExpiredSnapshotFiles(ClientContext &context, const Iceb
 			statistics_files.insert(entry.path);
 		}
 	}
+
+	//! A path the metadata lists outside the table location is not deleted
+	auto check_under_location = [&](const unordered_set<string> &paths, const char *path_kind) {
+		for (auto &path : paths) {
+			IcebergUtils::CheckPathUnderLocation(context, before.GetLocation(), path, path_kind);
+		}
+	};
+	check_under_location(data_files, "data file");
+	check_under_location(manifests_to_delete, "manifest file");
+	check_under_location(manifest_lists, "manifest list");
+	check_under_location(statistics_files, "statistics file");
 
 	result.data_files = Sorted(data_files);
 	result.manifests = Sorted(manifests_to_delete);

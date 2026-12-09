@@ -277,6 +277,8 @@ IcebergDataFileDescriptor IcebergScanPlanner::CreateDataFileDescriptor(const Bou
 	task.original_file_path = file.file_path;
 	task.file_path =
 	    GetOptions().allow_moved_paths ? IcebergUtils::GetFullPath(GetPath(), file.file_path, fs) : file.file_path;
+	IcebergUtils::CheckPathUnderTableLocation(context, GetOptions(), GetMetadata(), GetPath(), task.file_path,
+	                                          "data file");
 	task.file_format = file.file_format;
 	task.file_size_in_bytes = file.file_size_in_bytes;
 	task.record_count = file.record_count;

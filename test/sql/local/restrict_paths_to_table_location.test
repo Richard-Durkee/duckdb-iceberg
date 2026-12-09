@@ -1,0 +1,59 @@
+# name: test/sql/local/restrict_paths_to_table_location.test
+# description: iceberg_restrict_paths_to_table_location rejects paths in table metadata that are outside the table location
+# group: [local]
+
+include test/sql/init_requires
+
+require json
+
+query I
+SELECT current_setting('iceberg_restrict_paths_to_table_location');
+----
+false
+
+statement ok
+SET iceberg_restrict_paths_to_table_location = true;
+
+# The files are relocated under the table path, so they are under the table location.
+query I
+SELECT count(*) FROM iceberg_scan('{WORKING_DIRECTORY}/data/persistent/moved_deletion_vector_path', allow_moved_paths=true);
+----
+99
+
+# The location of the metadata is moved away from the manifest list
+statement ok
+COPY (
+    SELECT json_merge_patch(content::JSON, '{"location": "{TEST_DIR}/elsewhere"}')
+    FROM read_text('{WORKING_DIRECTORY}/data/persistent/moved_deletion_vector_path/metadata/v2.metadata.json')
+) TO '{TEST_DIR}/restrict_manifest_list.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+statement error
+SELECT count(*) FROM iceberg_scan('{TEST_DIR}/restrict_manifest_list.metadata.json');
+----
+The manifest list in the table metadata is not under the table location
+
+# The manifest list is under the location, but the manifests it lists are not
+statement ok
+COPY (
+    SELECT replace(content, '/tmp/old_location/default/deletion_vectors', '{WORKING_DIRECTORY}/data/persistent/moved_deletion_vector_path')
+    FROM read_text('{WORKING_DIRECTORY}/data/persistent/moved_deletion_vector_path/metadata/v2.metadata.json')
+) TO '{TEST_DIR}/restrict_manifest.metadata.json' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+statement error
+SELECT count(*) FROM iceberg_scan('{TEST_DIR}/restrict_manifest.metadata.json');
+----
+The manifest file in the table metadata is not under the table location
+
+# Without the setting the same tables fail later, when the listed files are opened
+statement ok
+SET iceberg_restrict_paths_to_table_location = false;
+
+statement error
+SELECT count(*) FROM iceberg_scan('{TEST_DIR}/restrict_manifest_list.metadata.json');
+----
+old_location
+
+statement error
+SELECT count(*) FROM iceberg_scan('{TEST_DIR}/restrict_manifest.metadata.json');
+----
+old_location

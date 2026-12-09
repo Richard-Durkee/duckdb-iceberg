@@ -993,6 +993,8 @@ IcebergTableMetadata IcebergTable::CreateMetadataFromLog(ClientContext &context,
 	}
 
 	auto &fs = FileSystem::GetFileSystem(context);
+	IcebergUtils::CheckPathUnderLocation(context, GetMetadata().GetLocation(),
+	                                     log[log_item_index.GetIndex()].metadata_file, "metadata log file");
 	auto metadata_file =
 	    IcebergFileCredentialsCallback::GetFileInfo(context, *this, log[log_item_index.GetIndex()].metadata_file);
 	auto parsed_metadata = IcebergTableMetadata::Parse(metadata_file, fs, "", context.GetContext());

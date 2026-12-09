@@ -226,6 +226,7 @@ static unique_ptr<FunctionData> IcebergPartitionStatisticsBind(ClientContext &co
 				continue;
 			}
 			auto path = resolved.ResolveStatisticsPath(file.path, options, fs);
+			IcebergUtils::CheckPathUnderLocation(context, resolved.table_location, path, "partition statistics file");
 			if (!StringUtil::EndsWith(StringUtil::Lower(path), ".parquet")) {
 				throw NotImplementedException("Partition statistics file '%s' is not a Parquet file", path);
 			}

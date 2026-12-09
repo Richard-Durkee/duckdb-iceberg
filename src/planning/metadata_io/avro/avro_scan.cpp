@@ -12,6 +12,7 @@
 #include "planning/metadata_io/avro/iceberg_avro_multi_file_list.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "iceberg_logging.hpp"
+#include "common/iceberg_utils.hpp"
 #include "planning/metadata_io/avro/iceberg_manifest_cache.hpp"
 
 namespace duckdb {
@@ -101,9 +102,19 @@ void AvroScan::FindCachedManifests() {
 	Value setting;
 	const bool enabled =
 	    context.TryGetCurrentSetting(ENABLE_MANIFEST_CACHE_CONFIG_VARIABLE, setting) && setting.GetValue<bool>();
+	const bool restrict_paths = IcebergUtils::RestrictPathsToTableLocation(context);
 	vector<idx_t> to_read;
 	for (auto index : info.manifest_indexes) {
 		auto &manifest = info.manifest_files[index];
+		if (restrict_paths) {
+			//! A cached manifest is not opened, so the check in CreateFileList does not see it
+			auto &manifest_path = manifest.GetFile().manifest_path;
+			IcebergUtils::CheckPathUnderTableLocation(
+			    context, info.options, info.metadata, info.iceberg_path,
+			    info.options.allow_moved_paths ? IcebergUtils::GetFullPath(info.iceberg_path, manifest_path, info.fs)
+			                                   : manifest_path,
+			    "manifest file");
+		}
 		if (enabled) {
 			auto key = ManifestCacheKey(info, index);
 			auto cached = ObjectCache::GetObjectCache(context).GetWithTypePrefix<IcebergParsedManifest>(key);

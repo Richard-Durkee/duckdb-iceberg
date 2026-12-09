@@ -10,6 +10,12 @@ namespace duckdb {
 static constexpr const char *VERSION_GUESSING_CONFIG_VARIABLE = "unsafe_enable_version_guessing";
 static constexpr const char *ENABLE_MANIFEST_CACHE_CONFIG_VARIABLE = "iceberg_enable_manifest_cache";
 
+// When true, a scan or a metadata function fails if a file path read from table metadata (manifest lists, manifests,
+// data files, delete files, statistics files) is not under the table location. Off by default, because tables that
+// were migrated or had files added by reference legitimately list files elsewhere.
+static constexpr const char *RESTRICT_PATHS_TO_TABLE_LOCATION_CONFIG_VARIABLE =
+    "iceberg_restrict_paths_to_table_location";
+
 // The Iceberg format version used when creating a new table without an explicit
 // 'format-version' property. Valid values are 2 and 3. Version 1 is not supported
 // for writing (NotImplementedException); anything outside [2, 3] is rejected

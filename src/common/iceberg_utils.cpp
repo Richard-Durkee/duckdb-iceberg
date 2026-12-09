@@ -24,6 +24,8 @@
 #include "catalog/rest/iceberg_file_credentials.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 bool IcebergUtils::IsIcebergCatalog(Catalog &catalog) {
@@ -378,6 +380,88 @@ string IcebergResolvedMetadata::ResolveStatisticsPath(const string &path, const 
 		return fs.JoinPath(table_location, path);
 	}
 	return options.allow_moved_paths ? IcebergUtils::GetFullPath(table_location, path, fs) : path;
+}
+
+namespace {
+
+//! A storage path split into the parts that decide which object it names. This is not duckdb::Path, which
+//! normalizes away the empty, '.' and '..' segments that have to be rejected here.
+struct SplitStoragePath {
+	string scheme;
+	string authority;
+	vector<string> segments;
+};
+
+bool TrySplitStoragePath(const string &input, SplitStoragePath &result) {
+	//! Storage clients cut these off, so the object they name differs from the one a prefix check sees
+	if (input.empty() || input.find_first_of("?#") != string::npos) {
+		return false;
+	}
+	idx_t rest_start = 0;
+	auto scheme_end = input.find("://");
+	if (scheme_end != string::npos) {
+		//! Case sensitive, as the file system only routes a lower case scheme to the remote file system
+		result.scheme = input.substr(0, scheme_end);
+		if (result.scheme == "s3a" || result.scheme == "s3n") {
+			result.scheme = "s3";
+		}
+		auto authority_start = scheme_end + 3;
+		auto authority_end = input.find('/', authority_start);
+		if (authority_end == string::npos) {
+			authority_end = input.size();
+		}
+		result.authority = input.substr(authority_start, authority_end - authority_start);
+		rest_start = MinValue<idx_t>(authority_end + 1, input.size());
+	} else if (input[0] == '/') {
+		result.authority = "/";
+		rest_start = 1;
+	}
+	//! Empty segments in the middle stay, as "a//b" and "a/b" are different object keys
+	result.segments = StringUtil::Split(input.substr(rest_start), '/');
+	for (auto &segment : result.segments) {
+		if (segment == "." || segment == "..") {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+bool IcebergUtils::IsPathUnderLocation(const string &location, const string &path) {
+	SplitStoragePath split_location;
+	SplitStoragePath split_path;
+	if (!TrySplitStoragePath(location, split_location) || !TrySplitStoragePath(path, split_path)) {
+		return false;
+	}
+	if (split_location.scheme != split_path.scheme || split_location.authority != split_path.authority ||
+	    split_location.segments.size() >= split_path.segments.size()) {
+		return false;
+	}
+	return std::equal(split_location.segments.begin(), split_location.segments.end(), split_path.segments.begin());
+}
+
+void IcebergUtils::CheckPathUnderTableLocation(ClientContext &context, const IcebergOptions &options,
+                                               const IcebergTableMetadata &metadata, const string &table_path,
+                                               const string &path, const char *path_kind) {
+	CheckPathUnderLocation(context, options.allow_moved_paths ? table_path : metadata.GetLocation(), path, path_kind);
+}
+
+bool IcebergUtils::RestrictPathsToTableLocation(ClientContext &context) {
+	Value restrict_paths;
+	return context.TryGetCurrentSetting(RESTRICT_PATHS_TO_TABLE_LOCATION_CONFIG_VARIABLE, restrict_paths) &&
+	       !restrict_paths.IsNull() && BooleanValue::Get(restrict_paths);
+}
+
+void IcebergUtils::CheckPathUnderLocation(ClientContext &context, const string &location, const string &path,
+                                          const char *path_kind) {
+	if (!RestrictPathsToTableLocation(context)) {
+		return;
+	}
+	if (!IsPathUnderLocation(location, path)) {
+		throw InvalidConfigurationException("The %s in the table metadata is not under the table location (%s is on)",
+		                                    path_kind, RESTRICT_PATHS_TO_TABLE_LOCATION_CONFIG_VARIABLE);
+	}
 }
 
 // Function to decompress a gz file content string

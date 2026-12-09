@@ -167,6 +167,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "values of its PARTITION clause, every row when there are none; 'dynamic' replaces the partitions that "
 	    "receive rows",
 	    LogicalType::VARCHAR, Value("static"), SetPartitionOverwriteMode);
+	config.AddExtensionOption(
+	    RESTRICT_PATHS_TO_TABLE_LOCATION_CONFIG_VARIABLE,
+	    "Fail when a file path read from Iceberg table metadata is not under the table location. Tables that list "
+	    "files elsewhere, such as files added by reference or under a custom write.data.path, can then no longer be "
+	    "read, and so can relative table paths with '.' or '..' segments. Snapshot expiration then deletes nothing.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption(ENABLE_MANIFEST_CACHE_CONFIG_VARIABLE,
 	                          "Cache immutable parsed Iceberg manifests and delete candidate indexes",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));

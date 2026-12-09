@@ -96,6 +96,8 @@ void IcebergManifestStore::LoadManifestList() {
 				auto manifest_list_full_path = context.options.allow_moved_paths
 				                                   ? IcebergUtils::GetFullPath(iceberg_path, snapshot.manifest_list, fs)
 				                                   : snapshot.manifest_list;
+				IcebergUtils::CheckPathUnderTableLocation(context.context, context.options, metadata, iceberg_path,
+				                                          manifest_list_full_path, "manifest list");
 				auto scan =
 				    AvroScan::ScanManifestList(snapshot_info, metadata, context.context, manifest_list_full_path,
 				                               manifest_list_entries, context.file_secret);

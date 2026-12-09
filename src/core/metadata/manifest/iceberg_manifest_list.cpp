@@ -898,6 +898,7 @@ void IcebergManifestList::LoadManifestFiles(const IcebergSnapshotScanInfo &snaps
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
 	}
 
+	IcebergUtils::CheckPathUnderLocation(context, metadata.GetLocation(), snapshot.manifest_list, "manifest list");
 	auto scan =
 	    AvroScan::ScanManifestList(snapshot_info, metadata, context, snapshot.manifest_list, result, file_secret);
 	auto manifest_list_reader = make_uniq<manifest_list::ManifestListReader>(*scan);
@@ -924,6 +925,8 @@ unique_ptr<IcebergManifestList> IcebergManifestList::Load(const string &iceberg_
 		auto manifest_list_full_path = options.allow_moved_paths
 		                                   ? IcebergUtils::GetFullPath(iceberg_path, snapshot.manifest_list, fs)
 		                                   : snapshot.manifest_list;
+		IcebergUtils::CheckPathUnderTableLocation(context, options, metadata, iceberg_path, manifest_list_full_path,
+		                                          "manifest list");
 		auto scan = AvroScan::ScanManifestList(snapshot_info, metadata, context, manifest_list_full_path,
 		                                       ret->manifest_entries, file_secret);
 		auto manifest_list_reader = make_uniq<manifest_list::ManifestListReader>(*scan);

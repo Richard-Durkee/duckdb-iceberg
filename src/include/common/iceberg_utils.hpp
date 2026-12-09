@@ -46,6 +46,21 @@ public:
 	//! used for the allow_moved_paths debug option which allows us to test with iceberg tables that
 	//! were moved without their paths updated
 	static string GetFullPath(const string &iceberg_path, const string &relative_file_path, FileSystem &fs);
+	//! Whether 'path' is a file under 'location': the same scheme (s3, s3a and s3n are the same) and bucket, with
+	//! 'location' as a prefix on a path-segment boundary. Case matters. A path with a '.' or '..' segment, a '?' or
+	//! a '#' is never under a location.
+	static bool IsPathUnderLocation(const string &location, const string &path);
+	//! Whether iceberg_restrict_paths_to_table_location is set
+	static bool RestrictPathsToTableLocation(ClientContext &context);
+	//! When iceberg_restrict_paths_to_table_location is set, throws unless 'path', a path read from table metadata,
+	//! is under 'location'. 'path_kind' names what the path is, for the error.
+	static void CheckPathUnderLocation(ClientContext &context, const string &location, const string &path,
+	                                   const char *path_kind);
+	//! CheckPathUnderLocation for a path as resolved for opening: the location is the one in the table metadata, or
+	//! 'table_path' when allow_moved_paths relocates the files
+	static void CheckPathUnderTableLocation(ClientContext &context, const IcebergOptions &options,
+	                                        const IcebergTableMetadata &metadata, const string &table_path,
+	                                        const string &path, const char *path_kind);
 	static string GetStorageLocation(ClientContext &context, const string &input);
 	static IcebergResolvedMetadata ResolveTableMetadata(ClientContext &context, const string &input,
 	                                                    const IcebergOptions &options);
